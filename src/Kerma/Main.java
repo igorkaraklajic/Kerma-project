@@ -1,6 +1,9 @@
-import Kerma.NetworkManager;
+package Kerma;
 
-void main() {
-  NetworkManager networkManager = new NetworkManager();
-  networkManager.start();
+public class Main {
+
+  public static void main(String[] args) {
+    NetworkManager networkManager = new NetworkManager();
+    networkManager.start();
+  }
 }
