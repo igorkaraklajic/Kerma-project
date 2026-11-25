@@ -52,7 +52,7 @@ public final  class  UTXOExecutor {
                 int index = input.outpoint().index();
 
                 if (inputTxid.equals(cbTxid)) {
-                    return new UtxoExecutionResult(-6, null);
+                    return new UtxoExecutionResult(-7, null);
                 }
                 if (!workingUtxoSet.remove(new UTXO(inputTxid, index))) {
                     return new UtxoExecutionResult(-7, null);

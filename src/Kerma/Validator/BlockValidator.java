@@ -2,26 +2,13 @@ package Kerma.Validator;
 
 import Kerma.Dto.BlockDto;
 import Kerma.Dto.BlockEntry;
-import Kerma.Dto.CoinbaseTransaction.CoinbaseTransactionFields;
-import Kerma.Dto.NormalTransaction.NormalTransactionFields;
-import Kerma.Dto.NormalTransaction.NormalTransactionInputs;
-import Kerma.Dto.NormalTransaction.NormalTransactionOutputs;
-import Kerma.Dto.Pair;
 import Kerma.Dto.TransactionDto;
-import Kerma.Dto.UTXO;
-import Kerma.NetworkManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import java.io.BufferedReader;
-import java.io.IOException;
 import java.io.PrintWriter;
 import java.math.BigInteger;
-import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.time.Instant;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.List;
@@ -43,27 +30,20 @@ public class BlockValidator {
 
     BlockEntry prevBlockEntry = null;
     String prevId = blockDto.previd();
-    if (prevId == null){
+    if (prevId == null) {
       String officialGenesisHash = "00002fa163c7dab0991544424b9fd302bb1782b185e5a3bbdf12afb758e57dee";
       // genesis block checks
       if (!hash.equals(officialGenesisHash)) {
         return -1;
       }
-      for (BlockEntry entry : knownBlocksEntryMap.values()) {
-        if (entry.height() == 0) {
-          return -1;
-        }
-      }
-      knownBlocksEntryMap.put(hash, new BlockEntry(0, blockDto, new HashSet<>()));
-      return 0;
-    } else if (isValidHex(prevId)){
+    } else if (isValidHex(prevId)) {
       prevBlockEntry = knownBlocksEntryMap.get(prevId);
       if (prevBlockEntry == null) {
         return -8; //this should never happen
       }
       BlockDto prevBlock = prevBlockEntry.blockDto();
       if (prevBlock == null) {
-        return -2;
+        return -2; //this should never happen
       }
       long currentTimestamp = Instant.now().getEpochSecond();
       if (prevBlockEntry.blockDto().created() >= blockDto.created() || blockDto.created() > currentTimestamp) {
@@ -93,7 +73,7 @@ public class BlockValidator {
 
     // block does not meet mining target
     if (!blockDto.T().equals("0000abc000000000000000000000000000000000000000000000000000000000")){
-      return -3;
+      return -2;
     }
     try {
       BigInteger hashValue = new BigInteger(hash, 16);
@@ -105,7 +85,7 @@ public class BlockValidator {
 
     } catch (NumberFormatException e) {
       // strings are not valid hexadecimal values
-      return -3;
+      return -2;
     }
 
     // check the validity of txids

@@ -245,7 +245,6 @@ public class NetworkManager {
         case "peers":
           handlePeersMsg(socket, writer, json);
           break;
-
         case "getobject":
           handleGetObjectMsg(socket, writer, json);
           break;
@@ -419,7 +418,7 @@ public class NetworkManager {
           String hash = BlockHashUtils.computeBlockId(json.get("object"));
 
           if (!knownObjectsMap.containsKey(hash)) {
-            knownObjectsMap.put(hash, transactionDto); //TODO: Check if there is a limit of entries
+            knownObjectsMap.put(hash, transactionDto);
             saveObjects(knownObjectsMap);
             broadcastObjectMsg(hash);
           }
@@ -434,76 +433,75 @@ public class NetworkManager {
   }
 
   private void handleBlockObject(Socket socket, PrintWriter writer, JsonNode json) {
-      JsonNode blockNode = json.get("object");
+    JsonNode blockNode = json.get("object");
 
-      if (blockNode == null || !blockNode.isObject()) {
-        sendError(writer, "INVALID_FORMAT", "Invalid block object");
-        try { socket.close(); } catch (IOException ignored) {}
-        return;
-      }
-      new Thread(()->{
-        try {
-          BlockDto blockDto = objectMapper.treeToValue(blockNode, BlockDto.class);
+    if (blockNode == null || !blockNode.isObject()) {
+      sendError(writer, "INVALID_FORMAT", "Invalid block object");
+      try { socket.close(); } catch (IOException ignored) {}
+      return;
+    }
+    new Thread(() -> {
+      try {
+        BlockDto blockDto = objectMapper.treeToValue(blockNode, BlockDto.class);
 
-          if (blockDto == null || blockDto.type() == null || !blockDto.type().equals("block")) {
+        if (blockDto == null || blockDto.type() == null || !blockDto.type().equals("block")) {
+          sendError(writer, "INVALID_FORMAT", "Invalid object format");
+          try { socket.close(); } catch (IOException ignored) {}
+          return;
+        }
+
+        String hash = BlockHashUtils.computeBlockId(blockNode);
+
+        if (knownBlocksEntryMap.containsKey(hash)) {
+          return;
+        }
+        int status = BlockValidator.isBlockValid(blockDto, knownBlocksEntryMap, hash, knownObjectsMap, activeConnectionsWriters);
+
+        switch (status) {
+          case -1:
+            sendError(writer, "INVALID_GENESIS", "The block attempts to overwrite the genesis block");
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -2:
             sendError(writer, "INVALID_FORMAT", "Invalid object format");
             try { socket.close(); } catch (IOException ignored) {}
-            return;
-          }
-
-          String hash = BlockHashUtils.computeBlockId(blockNode);
-
-          if (knownBlocksEntryMap.containsKey(hash)) {
-            return;
-          }
-
-          int status = BlockValidator.isBlockValid(blockDto, knownBlocksEntryMap, hash, knownObjectsMap, activeConnectionsWriters);
-
-          switch (status) {
-            case -1:
-              sendError(writer, "INVALID_GENESIS", "The block attempts to overwrite the genesis block");
-              try { socket.close(); } catch (IOException ignored) {}
-              break;
-            case -2:
-              sendError(writer, "INVALID_FORMAT", "Invalid object format");
-              try { socket.close(); } catch (IOException ignored) {}
-              break;
-            case -3:
-              sendError(writer, "INVALID_BLOCK_POW", "Block " + hash + " does not meet mining target");
-              try { socket.close(); } catch (IOException ignored) {}
-              break;
-            case -4:
-              sendError(writer, "INVALID_BLOCK_TIMESTAMP", "Block " + hash +
-                      " contains a timestamp not strictly greater than that of the parent block, or is in the future");
-              try { socket.close(); } catch (IOException ignored) {}
-              break;
-            case -5:
-              sendError(writer, "UNFINDABLE_OBJECT",
-                      "The node could not verify an object because it failed to receive a dependent object after 5s");
-              break;
-            case -6:
-              sendError(writer, "INVALID_BLOCK_COINBASE",
-                      "a Coinbase transaction was either present at another index other than the first index or invalid");
-              try { socket.close(); } catch (IOException ignored) {}
-              break;
-            case -7:
-              sendError(writer, "INVALID_TX_OUTPOINT", " A transaction spends an output that is not in the UTXO set");
-              try { socket.close(); } catch (IOException ignored) {}
-              break;
-            case -8:
-              sendError(writer, "UNKNOWN_OBJECT", "Parent block not found");
-              break;
-            case 0:
-              broadcastObjectMsg(hash);
-              break;
-            default:
-              break;
-          }
-        } catch (IOException e) {
-          sendError(writer, "INVALID_FORMAT", "IO parsing error occurred");
-          try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -3:
+            sendError(writer, "INVALID_BLOCK_POW", "Block " + hash + " does not meet mining target");
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -4:
+            sendError(writer, "INVALID_BLOCK_TIMESTAMP", "Block " + hash +
+                " contains a timestamp not strictly greater than that of the parent block, or is in the future");
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -5:
+            sendError(writer, "UNFINDABLE_OBJECT",
+                "The node could not verify an object because it failed to receive a dependent object after 5s");
+            break;
+          case -6:
+            sendError(writer, "INVALID_BLOCK_COINBASE",
+                "a Coinbase transaction was either present at another index other than the first index or invalid");
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -7:
+            sendError(writer, "INVALID_TX_OUTPOINT", " A transaction spends an output that is not in the UTXO set");
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -8:
+            sendError(writer, "UNKNOWN_OBJECT", "Parent block not found");
+            break;
+          case 0:
+            broadcastObjectMsg(hash);
+            break;
+          default:
+            break;
         }
-      }).start();
+      } catch (IOException e) {
+        sendError(writer, "INVALID_FORMAT", "IO parsing error occurred");
+        try { socket.close(); } catch (IOException ignored) {}
+      }
+    }).start();
   }
 
   private void broadcastObjectMsg(String objectId) {
