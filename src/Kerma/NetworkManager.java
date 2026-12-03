@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.math.BigInteger;
 
 public class NetworkManager {
   private final int port = 18018;
@@ -44,6 +45,8 @@ public class NetworkManager {
   private Set<PrintWriter> activeConnectionsWriters = ConcurrentHashMap.newKeySet();
   private Map<String, Pair> activeConnectionsMap = new ConcurrentHashMap<>();
   private Map<String, BlockEntry> knownBlocksEntryMap = new ConcurrentHashMap<>();
+  private volatile String chainTip = GENESIS_ID;
+  private static final String TARGET = "0000abc000000000000000000000000000000000000000000000000000000000";
   private static final ObjectMapper objectMapper = new ObjectMapper();
   private Map<String, Integer> invalidIds = new ConcurrentHashMap<>();
   private Set<String> notYetVerifiedIds =  ConcurrentHashMap.newKeySet();
@@ -177,7 +180,7 @@ public class NetworkManager {
 
       System.out.println("Sent the hello message");
       sendGetPeersMsg(writer);
-
+      sendGetChainTipMsg(writer);
       System.out.println("Sent the getpeers message");
 
       socket.setSoTimeout(20000);
@@ -213,6 +216,11 @@ public class NetworkManager {
   private void sendGetPeersMsg(PrintWriter writer) {
     String getPeersMsg = "{\"type\":\"getpeers\"}";
     writer.print(getPeersMsg + "\n");
+    writer.flush();
+  }
+  private void sendGetChainTipMsg(PrintWriter writer) {
+    String getChainTipMsg = "{\"type\":\"getchaintip\"}";
+    writer.println(getChainTipMsg);
     writer.flush();
   }
 
@@ -255,6 +263,12 @@ public class NetworkManager {
           break;
         case "object":
           handleObjectMsg(socket, writer, json);
+          break;
+        case "getchaintip":
+          handleGetChainTipMsg(socket, writer, json);
+          break;
+        case "chaintip":
+          handleChainTipMsg(socket, writer, json);
           break;
         default:
           break;
@@ -513,6 +527,7 @@ public class NetworkManager {
             invalidIds.put(hash, -9);
             break;
           case 0:
+            updateChainTip(hash);
             broadcastObjectMsg(hash);
             break;
           default:
@@ -651,4 +666,90 @@ public class NetworkManager {
       );
     }
   }
+  private synchronized void updateChainTip(String hash) {
+    BlockEntry newBlock = knownBlocksEntryMap.get(hash);
+    BlockEntry currentTip = knownBlocksEntryMap.get(chainTip);
+
+    if (newBlock == null) {
+      return;
+    }
+
+    if (currentTip == null || newBlock.height() > currentTip.height()) {
+      chainTip = hash;
+      System.out.println("New chain tip: " + chainTip);
+    }
+  }
+  private void handleGetChainTipMsg(Socket socket, PrintWriter writer, JsonNode json) {
+    try {
+      if (json.size() != 1) {
+        sendError(writer, "INVALID_FORMAT", "Invalid getchaintip message");
+        socket.close();
+        return;
+      }
+
+      var response = objectMapper.createObjectNode();
+
+      response.put("type", "chaintip");
+      response.put("blockid", chainTip);
+
+      writer.println(objectMapper.writeValueAsString(response));
+
+    } catch (IOException e) {
+      try {
+        socket.close();
+      } catch (IOException ignored) {}
+    }
+  }
+
+  private void handleChainTipMsg(Socket socket, PrintWriter writer, JsonNode json) {
+
+    try {
+      if (json.size() != 2 || !json.path("blockid").isTextual() || !json.get("blockid").asText().matches("[0-9a-f]{64}")) {
+
+        sendError(writer, "INVALID_FORMAT", "Invalid chaintip message");
+        socket.close();
+        return;
+      }
+
+      String blockId = json.get("blockid").asText();
+
+      if (knownObjectsMap.containsKey(blockId)) {
+        sendError(writer, "INVALID_FORMAT", "Chaintip references a transaction");
+        socket.close();
+        return;
+      }
+      BigInteger hashValue = new BigInteger(blockId, 16);
+      BigInteger targetValue = new BigInteger(TARGET, 16);
+
+      if (hashValue.compareTo(targetValue) >= 0) {
+        sendError(writer, "INVALID_BLOCK_POW", "Chaintip does not meet mining target");
+        socket.close();
+        return;
+      }
+
+      if (knownBlocksEntryMap.containsKey(blockId)) {
+        updateChainTip(blockId);
+        return;
+      }
+
+      var request = objectMapper.createObjectNode();
+      request.put("type", "getobject");
+      request.put("objectid", blockId);
+
+      String requestJson = objectMapper.writeValueAsString(request);
+
+      for (PrintWriter peerWriter : activeConnectionsWriters) {
+        synchronized (peerWriter) {
+          peerWriter.println(requestJson);
+          peerWriter.flush();
+        }
+      }
+
+    } catch (IOException e) {
+      try {
+        socket.close();
+      } catch (IOException ignored) {}
+    }
+  }
+
 }
