@@ -45,6 +45,8 @@ public class NetworkManager {
   private Map<String, Pair> activeConnectionsMap = new ConcurrentHashMap<>();
   private Map<String, BlockEntry> knownBlocksEntryMap = new ConcurrentHashMap<>();
   private static final ObjectMapper objectMapper = new ObjectMapper();
+  private Map<String, Integer> invalidIds = new ConcurrentHashMap<>();
+  private Set<String> notYetVerifiedIds =  ConcurrentHashMap.newKeySet();
   private final String selfAddress = "9.205.248.253:18018";
   public void start() {
     initGenesis();
@@ -391,32 +393,37 @@ public class NetworkManager {
         try { socket.close(); } catch (IOException ignored) {}
         return;
       }
-
+      String hash = BlockHashUtils.computeBlockId(json.get("object"));
+      notYetVerifiedIds.add(hash);
       int status = TransactionValidator.isValidTransaction(json.get("object"), knownObjectsMap);
+      notYetVerifiedIds.remove(hash);
 
       switch (status) {
         case 1:
           sendError(writer, "INVALID_FORMAT", "Invalid transaction format");
+          invalidIds.put(hash, 1);
           try { socket.close(); } catch (IOException ignored) {}
           break;
         case 2:
           sendError(writer, "INVALID_TX_OUTPOINT", "Outpoint index not found");
+          invalidIds.put(hash, 2);
           try { socket.close(); } catch (IOException ignored) {}
           break;
         case 3:
           sendError(writer, "INVALID_TX_CONSERVATION", "Sum of inputs is less than sum of outputs");
+          invalidIds.put(hash, 3);
           try { socket.close(); } catch (IOException ignored) {}
           break;
         case 4:
           sendError(writer, "INVALID_TX_SIGNATURE", "Signature verification failed");
+          invalidIds.put(hash, 4);
           try { socket.close(); } catch (IOException ignored) {}
           break;
         case -1:
           sendError(writer, "UNKNOWN_OBJECT", "Transaction object not found");
+          invalidIds.put(hash, -1);
           break;
         case 0:
-          String hash = BlockHashUtils.computeBlockId(json.get("object"));
-
           if (!knownObjectsMap.containsKey(hash)) {
             knownObjectsMap.put(hash, transactionDto);
             saveObjects(knownObjectsMap);
@@ -455,41 +462,55 @@ public class NetworkManager {
         if (knownBlocksEntryMap.containsKey(hash)) {
           return;
         }
-        int status = BlockValidator.isBlockValid(blockDto, knownBlocksEntryMap, hash, knownObjectsMap, activeConnectionsWriters);
+        notYetVerifiedIds.add(hash);
+        int status = BlockValidator.isBlockValid(blockDto, knownBlocksEntryMap, hash, knownObjectsMap, activeConnectionsWriters, invalidIds, notYetVerifiedIds);
+        notYetVerifiedIds.remove(hash);
 
         switch (status) {
           case -1:
             sendError(writer, "INVALID_GENESIS", "The block attempts to overwrite the genesis block");
+            invalidIds.put(hash, -1);
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -2:
             sendError(writer, "INVALID_FORMAT", "Invalid object format");
+            invalidIds.put(hash, -2);
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -3:
             sendError(writer, "INVALID_BLOCK_POW", "Block " + hash + " does not meet mining target");
+            invalidIds.put(hash, -3);
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -4:
             sendError(writer, "INVALID_BLOCK_TIMESTAMP", "Block " + hash +
                 " contains a timestamp not strictly greater than that of the parent block, or is in the future");
+            invalidIds.put(hash, -4);
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -5:
             sendError(writer, "UNFINDABLE_OBJECT",
                 "The node could not verify an object because it failed to receive a dependent object after 5s");
+            invalidIds.put(hash, -5);
             break;
           case -6:
             sendError(writer, "INVALID_BLOCK_COINBASE",
                 "a Coinbase transaction was either present at another index other than the first index or invalid");
+            invalidIds.put(hash, -6);
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -7:
             sendError(writer, "INVALID_TX_OUTPOINT", " A transaction spends an output that is not in the UTXO set");
+            invalidIds.put(hash, -7);
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -8:
             sendError(writer, "UNKNOWN_OBJECT", "Parent block not found");
+            invalidIds.put(hash, -8);
+            break;
+          case -9:
+            sendError(writer, "INVALID_ANCESTRY", "This block depends on an invalid block");
+            invalidIds.put(hash, -9);
             break;
           case 0:
             broadcastObjectMsg(hash);
