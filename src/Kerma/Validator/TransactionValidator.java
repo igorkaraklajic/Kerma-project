@@ -13,6 +13,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.Map;
 import java.util.regex.Pattern;
 import java.math.BigInteger;
+import java.io.PrintWriter;
+import java.util.Set;
+import java.util.HashSet;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class TransactionValidator {
   private static final ObjectMapper objectMapper = new ObjectMapper();
@@ -25,8 +29,18 @@ public final class TransactionValidator {
   private static final int INVALID_TX_OUTPOINT = 2;
   private static final int INVALID_TX_CONSERVATION = 3;
   private static final int INVALID_TX_SIGNATURE = 4;
+  private static final int UNFINDABLE_OBJECT = -5;
+  private static final int INVALID_ANCESTRY = -9;
 
   public static int isValidTransaction(JsonNode node, Map<String, TransactionDto> knownObjMap) {
+      return isValidTransaction(node, knownObjMap, null, null, null, null);
+  }
+
+  public static int isValidTransaction(JsonNode node, Map<String, TransactionDto> knownObjMap,
+                                       Set<PrintWriter> activeConnectionWriters,
+                                       Map<String, Integer> invalidIds,
+                                       Set<String> notYetVerifiedIds,
+                                       Set<String> receivedIds) {
     if(node == null || !node.isObject()) {
         return INVALID_FORMAT;
     }
@@ -62,17 +76,58 @@ public final class TransactionValidator {
             }
             byte[] plaintextBytes = objectMapper.writeValueAsBytes(txCopy);
 
-            BigInteger sumInputValues = BigInteger.ZERO;
+            Set<String> missingTxids = ConcurrentHashMap.newKeySet();
+            Set<String> seenOutpoints = new HashSet<>();
+
             for (var input : normal.inputs()) {
-                if(input.outpoint() == null || input.outpoint().txid() == null || input.outpoint().index() < 0) {
+                if (input.outpoint() == null || input.outpoint().txid() == null || input.outpoint().index() < 0) {
                     return INVALID_FORMAT;
                 }
                 String txid = input.outpoint().txid();
                 int index = input.outpoint().index();
 
-                if(!HEX_64.matcher(txid).matches() || index < 0) {
+                if (!HEX_64.matcher(txid).matches() || index < 0) {
                     return INVALID_FORMAT;
                 }
+                if (input.sig() == null || !HEX_128.matcher(input.sig()).matches()) {
+                    return INVALID_FORMAT;
+                }
+                if (!seenOutpoints.add(txid + ":" + index)) {
+                    return INVALID_TX_OUTPOINT;
+                }
+                if (invalidIds != null && invalidIds.containsKey(txid)) {
+                    return INVALID_ANCESTRY;
+                }
+
+                TransactionDto refDto = knownObjMap.get(txid);
+                if (refDto == null) {
+                    missingTxids.add(txid);
+                } else {
+                    OutputData refOutput = getOutputAt(refDto, index);
+                    if (refOutput == null) {
+                        return INVALID_TX_OUTPOINT;
+                    }
+                    if (!SignatureUtils.verifySignature(plaintextBytes, input.sig(), refOutput.pubkey())) {
+                        return INVALID_TX_SIGNATURE;
+                    }
+                }
+            }
+
+            if (!missingTxids.isEmpty()) {
+                if (activeConnectionWriters == null) {
+                    return UNKNOWN_OBJECT;
+                }
+                BlockValidator.sendGetObjectRequests(missingTxids, activeConnectionWriters, receivedIds, null, knownObjMap, invalidIds);
+                int fetchStatus = BlockValidator.awaitDependencies(missingTxids, false, null, knownObjMap, invalidIds, notYetVerifiedIds, receivedIds);
+                if (fetchStatus != 0) {
+                    return fetchStatus == -2 ? INVALID_FORMAT : fetchStatus;
+                }
+            }
+
+            BigInteger sumInputValues = BigInteger.ZERO;
+            for (var input : normal.inputs()) {
+                String txid = input.outpoint().txid();
+                int index = input.outpoint().index();
                 TransactionDto refDto = knownObjMap.get(txid);
                 if (refDto == null) {
                     return UNKNOWN_OBJECT;
@@ -81,23 +136,17 @@ public final class TransactionValidator {
                 if (refOutput == null) {
                     return INVALID_TX_OUTPOINT;
                 }
-
-                sumInputValues = sumInputValues.add(refOutput.value());
-
-                if(input.sig() == null || !HEX_128.matcher(input.sig()).matches()) {
-                    return INVALID_FORMAT;
-                }
-
-                if(!SignatureUtils.verifySignature(plaintextBytes, input.sig(), refOutput.pubkey())) {
+                if (!SignatureUtils.verifySignature(plaintextBytes, input.sig(), refOutput.pubkey())) {
                     return INVALID_TX_SIGNATURE;
                 }
+                sumInputValues = sumInputValues.add(refOutput.value());
             }
 
             BigInteger sumOutputValues = BigInteger.ZERO;
-            for (NormalTransactionOutputs outputs : normal.outputs()){
+            for (NormalTransactionOutputs outputs : normal.outputs()) {
                 sumOutputValues = sumOutputValues.add(outputs.value());
             }
-            if(sumInputValues.compareTo(sumOutputValues) < 0) {
+            if (sumInputValues.compareTo(sumOutputValues) < 0) {
                 return INVALID_TX_CONSERVATION;
             }
             return VALID;

@@ -21,7 +21,7 @@ public class BlockValidator {
 
   public static int isBlockValid(BlockDto blockDto, Map<String, BlockEntry> knownBlocksEntryMap, String hash,
                                  Map<String, TransactionDto> knownObjectsMap, Set<PrintWriter> activeConnectionsWriters,
-                                 Map<String, Integer> invalidIds, Set<String> notYetVerifiedIds) {
+                                 Map<String, Integer> invalidIds, Set<String> notYetVerifiedIds, Set<String> reveivedIds) {
     //check if it was already processed
     if (knownBlocksEntryMap.containsKey(hash)) {
       return 1;
@@ -79,6 +79,9 @@ public class BlockValidator {
     // check the validity of txids
     Set<String> missing = ConcurrentHashMap.newKeySet();
     for (String txid : blockDto.txids()) {
+      if (invalidIds.containsKey(txid)) {
+        return -9;
+      }
       if (!knownObjectsMap.containsKey(txid)) {
         missing.add(txid);
       }
@@ -96,20 +99,16 @@ public class BlockValidator {
         return -1;
       }
     } else if (isValidHex(prevId)) {
+      if (knownObjectsMap.containsKey(prevId)) {
+        return -2;
+      }
+      if (invalidIds.containsKey(prevId)) {
+        return -9;
+      }
+
       prevBlockEntry = knownBlocksEntryMap.get(prevId);
       if (prevBlockEntry == null) {
         missingBlock.add(prevId);
-        valueCodeFromParentId = sendRequestsUnderTimeout(missingBlock, activeConnectionsWriters, knownBlocksEntryMap,null, invalidIds, notYetVerifiedIds)
-            .thenApply(returnedBoolean -> {
-              if (!returnedBoolean) {
-                if(missingBlock.stream().anyMatch(invalidIds::containsKey)) {
-                  return -9;
-                }
-                return -5;
-              }
-
-              return ancestorBlockChecks(knownBlocksEntryMap, blockDto, prevId);
-            });
       } else {
         int code = ancestorBlockChecks(knownBlocksEntryMap, blockDto, prevId);
         if (code != 0) {
@@ -120,22 +119,24 @@ public class BlockValidator {
       return -2;
     }
 
-    CompletableFuture<Boolean> resultAfterRequestingTxids = sendRequestsUnderTimeout(missing, activeConnectionsWriters, null, knownObjectsMap, invalidIds, notYetVerifiedIds);
-    if (resultAfterRequestingTxids.join() != true) {
-      if(missing.stream().anyMatch(invalidIds::containsKey)) {
-        return -9;
-      }
-      return -5;
+    sendGetObjectRequests(missingBlock, activeConnectionsWriters, reveivedIds, knownBlocksEntryMap, knownObjectsMap, invalidIds);
+    sendGetObjectRequests(missing, activeConnectionsWriters, reveivedIds, knownBlocksEntryMap, knownObjectsMap, invalidIds);
+
+    int txStatus = awaitDependencies(missing, false, knownBlocksEntryMap, knownObjectsMap, invalidIds, notYetVerifiedIds, reveivedIds);
+    if (txStatus != 0) {
+      return txStatus;
     }
 
     if (prevBlockEntry == null) {
-        Integer resolvedValueCodeFromParentId = valueCodeFromParentId.join();
-        if (resolvedValueCodeFromParentId != null) {
-          if (resolvedValueCodeFromParentId != 0) {
-            return resolvedValueCodeFromParentId;
-          }
-          prevBlockEntry = knownBlocksEntryMap.get(prevId);
-        }
+      int parentStatus = awaitDependencies(missingBlock, true, knownBlocksEntryMap, knownObjectsMap, invalidIds, notYetVerifiedIds, reveivedIds);
+      if (parentStatus != 0) {
+        return parentStatus;
+      }
+      int code = ancestorBlockChecks(knownBlocksEntryMap, blockDto, prevId);
+      if (code != 0) {
+        return code;
+      }
+      prevBlockEntry = knownBlocksEntryMap.get(prevId);
     }
 
     if (prevBlockEntry != null) {
@@ -189,62 +190,98 @@ public class BlockValidator {
     return 0;
   }
 
-  private static CompletableFuture<Boolean> sendRequestsUnderTimeout(Set<String> missing, Set<PrintWriter> activeConnectionsWriters,
-                                                                     Map<String, BlockEntry> knownBlocksEntryMap, Map<String, TransactionDto> knownObjectsMap,
-                                                                     Map<String, Integer> invalidIds, Set<String> notYetVerifiedIds) {
-    return CompletableFuture.supplyAsync(() -> {
-      if (missing.isEmpty()) {
-        return true;
+  public static void sendGetObjectRequests(Set<String> ids, Set<PrintWriter> activeConnectionsWriters,
+                                       Set<String> receivedIds, Map<String, BlockEntry> knownBlocksEntryMap,
+                                       Map<String, TransactionDto> knownObjectsMap, Map<String, Integer> invalidIds) {
+    if (ids == null || ids.isEmpty() || activeConnectionsWriters == null) {
+      return;
+    }
+    for (String id : ids) {
+      if ((receivedIds != null && receivedIds.contains(id))
+              || (knownBlocksEntryMap != null && knownBlocksEntryMap.containsKey(id))
+              || (knownObjectsMap != null && knownObjectsMap.containsKey(id))
+              || (invalidIds != null && invalidIds.containsKey(id))) {
+        continue;
       }
-
-      for (String id : missing) {
-        var request = objectMapper.createObjectNode();
-        request.put("type", "getobject");
-        request.put("objectid", id);
-        String jsonRequest;
-        try {
-          jsonRequest = objectMapper.writeValueAsString(request);
-        } catch (Exception e) {
-          return false;
-        }
+      var request = objectMapper.createObjectNode();
+      request.put("type", "getobject");
+      request.put("objectid", id);
+      String jsonRequest;
+      try {
+        jsonRequest = objectMapper.writeValueAsString(request);
         for (PrintWriter writer : activeConnectionsWriters) {
           synchronized (writer) {
             writer.println(jsonRequest);
             writer.flush();
           }
         }
+      } catch (Exception e) {
+      }
+    }
+  }
+
+
+  public static int awaitDependencies(Set<String> missing, boolean expectBlock,
+                                     Map<String, BlockEntry> knownBlocksEntryMap,
+                                     Map<String, TransactionDto> knownObjectsMap,
+                                     Map<String, Integer> invalidIds,
+                                     Set<String> notYetVerifiedIds,
+                                     Set<String> receivedIds) {
+    if (missing == null || missing.isEmpty()) {
+      return 0;
+    }
+    long deadline = System.currentTimeMillis() + 5000L;
+    while (true) {
+      boolean allFound = true;
+      for (String id : missing) {
+        if (invalidIds != null && invalidIds.containsKey(id)) {
+          return -9;
+        }
+        boolean here = (receivedIds != null && receivedIds.contains(id))
+                || (knownBlocksEntryMap != null && knownBlocksEntryMap.containsKey(id))
+                || (knownObjectsMap != null && knownObjectsMap.containsKey(id));
+        if (!here) {
+          allFound = false;
+          break;
+        }
+      }
+      if (allFound) {
+        break;
+      }
+      if (System.currentTimeMillis() >= deadline) {
+        return -5;
       }
 
-      long deadline = System.currentTimeMillis() + 5000L;
-      while (System.currentTimeMillis() < deadline) {
-        boolean allFound = true;
-        boolean isAnyInvalid = false;
-        for (String id : missing) {
-          if (invalidIds.containsKey(id)) {
-            isAnyInvalid = true;
-            break;
-          }
-          if ((knownBlocksEntryMap != null && !knownBlocksEntryMap.containsKey(id))
-              || (knownObjectsMap != null && !knownObjectsMap.containsKey(id))
-              || (notYetVerifiedIds != null && !notYetVerifiedIds.contains(id))) {
-            allFound = false;
-            break;
-          }
+      try {
+        Thread.sleep(50);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return -5;
+      }
+    }
+
+    while (notYetVerifiedIds != null && missing.stream().anyMatch(notYetVerifiedIds::contains)) {
+      try {
+        Thread.sleep(50);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return -5;
+      }
+    }
+    for (String id : missing) {
+      if (invalidIds != null && invalidIds.containsKey(id)) {
+        return -9;
+      }
+      if (expectBlock) {
+        if (knownBlocksEntryMap == null || !knownBlocksEntryMap.containsKey(id)) {
+          return (knownObjectsMap != null && knownObjectsMap.containsKey(id)) ? -2 : -5;
         }
-        if (isAnyInvalid) {
-          return false;
-        }
-        if (allFound) {
-          return true;
-        }
-        try {
-          Thread.sleep(50);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          return false;
+      } else {
+        if (knownObjectsMap == null || !knownObjectsMap.containsKey(id)) {
+          return (knownBlocksEntryMap != null && knownBlocksEntryMap.containsKey(id)) ? -2 : -5;
         }
       }
-      return false;
-    });
+    }
+    return 0;
   }
 }

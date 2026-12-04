@@ -50,6 +50,7 @@ public class NetworkManager {
   private static final ObjectMapper objectMapper = new ObjectMapper();
   private Map<String, Integer> invalidIds = new ConcurrentHashMap<>();
   private Set<String> notYetVerifiedIds =  ConcurrentHashMap.newKeySet();
+  private Set<String> receivedIds = ConcurrentHashMap.newKeySet();
   private final String selfAddress = "9.205.248.253:18018";
   public void start() {
     initGenesis();
@@ -342,7 +343,7 @@ public class NetworkManager {
     }
 
     String objectId = json.get("objectid").asText();
-    if (knownObjectsMap.containsKey(objectId) || knownBlocksEntryMap.containsKey(objectId)) {
+    if (knownObjectsMap.containsKey(objectId) || knownBlocksEntryMap.containsKey(objectId) || notYetVerifiedIds.contains(objectId) || invalidIds.containsKey(objectId)) {
       return;
     }
 
@@ -387,12 +388,48 @@ public class NetworkManager {
   }
 
   private void handleObjectMsg(Socket socket, PrintWriter writer, JsonNode json) {
-    String type = json.get("object").path("type").asText();
+    JsonNode objectNode = json.get("object");
+    if (objectNode == null || !objectNode.isObject()) {
+      sendError(writer, "INVALID_FORMAT", "Missing or invalid object field");
+      try {
+        socket.close();
+      } catch (IOException ignored) {}
+      return;
+    }
+
+    String objHash;
+    try {
+      objHash = BlockHashUtils.computeBlockId(objectNode);
+    } catch (IOException e) {
+      sendError(writer, "INVALID_FORMAT", "Invalid object JSON");
+      try {
+        socket.close();
+      } catch (IOException ignored) {}
+      return;
+    }
+
+    if (knownObjectsMap.containsKey(objHash) || knownBlocksEntryMap.containsKey(objHash)) {
+      return;
+    }
+
+    if (invalidIds.containsKey(objHash)) {
+      sendError(writer, "INVALID_FORMAT", "Object already known to be invalid");
+      return;
+    }
+
+    if (!notYetVerifiedIds.add(objHash)) {
+      return;
+    }
+    receivedIds.add(objHash);
+
+    String type = objectNode.path("type").asText();
     if ("transaction".equals(type)) {
       handleTransactionObject(socket, writer, json);
     } else if ("block".equals(type)) {
       handleBlockObject(socket, writer, json);
     } else {
+      invalidIds.put(objHash, 1);
+      notYetVerifiedIds.remove(objHash);
       sendError(writer, "INVALID_FORMAT", "Unknown object type");
       try {
         socket.close();
@@ -400,85 +437,106 @@ public class NetworkManager {
     }
   }
   private void handleTransactionObject(Socket socket, PrintWriter writer, JsonNode json) {
+    JsonNode txNode = json.get("object");
+    String hash;
     try {
-      TransactionDto transactionDto = objectMapper.treeToValue(json.get("object"), TransactionDto.class);
-      if (transactionDto == null) {
-        sendError(writer, "INVALID_FORMAT", "Invalid object message");
-        try { socket.close(); } catch (IOException ignored) {}
-        return;
-      }
-      String hash = BlockHashUtils.computeBlockId(json.get("object"));
-      notYetVerifiedIds.add(hash);
-      int status = TransactionValidator.isValidTransaction(json.get("object"), knownObjectsMap);
-      notYetVerifiedIds.remove(hash);
-
-      switch (status) {
-        case 1:
-          sendError(writer, "INVALID_FORMAT", "Invalid transaction format");
-          invalidIds.put(hash, 1);
-          try { socket.close(); } catch (IOException ignored) {}
-          break;
-        case 2:
-          sendError(writer, "INVALID_TX_OUTPOINT", "Outpoint index not found");
-          invalidIds.put(hash, 2);
-          try { socket.close(); } catch (IOException ignored) {}
-          break;
-        case 3:
-          sendError(writer, "INVALID_TX_CONSERVATION", "Sum of inputs is less than sum of outputs");
-          invalidIds.put(hash, 3);
-          try { socket.close(); } catch (IOException ignored) {}
-          break;
-        case 4:
-          sendError(writer, "INVALID_TX_SIGNATURE", "Signature verification failed");
-          invalidIds.put(hash, 4);
-          try { socket.close(); } catch (IOException ignored) {}
-          break;
-        case -1:
-          sendError(writer, "UNKNOWN_OBJECT", "Transaction object not found");
-          invalidIds.put(hash, -1);
-          break;
-        case 0:
-          if (!knownObjectsMap.containsKey(hash)) {
-            knownObjectsMap.put(hash, transactionDto);
-            saveObjects(knownObjectsMap);
-            broadcastObjectMsg(hash);
-          }
-          break;
-        default:
-          break;
-      }
+      hash = BlockHashUtils.computeBlockId(txNode);
     } catch (IOException e) {
-      sendError(writer, "INVALID_FORMAT", "IO parsing error occurred");
-      try { socket.close(); } catch (IOException ignored) {}
-    }
-  }
-
-  private void handleBlockObject(Socket socket, PrintWriter writer, JsonNode json) {
-    JsonNode blockNode = json.get("object");
-
-    if (blockNode == null || !blockNode.isObject()) {
-      sendError(writer, "INVALID_FORMAT", "Invalid block object");
+      sendError(writer, "INVALID_FORMAT", "Invalid object JSON");
       try { socket.close(); } catch (IOException ignored) {}
       return;
     }
     new Thread(() -> {
       try {
+        TransactionDto transactionDto = objectMapper.treeToValue(txNode, TransactionDto.class);
+        if (transactionDto == null) {
+          invalidIds.put(hash, 1);
+          sendError(writer, "INVALID_FORMAT", "Invalid object message");
+          try { socket.close(); } catch (IOException ignored) {}
+          return;
+        }
+        int status = TransactionValidator.isValidTransaction(txNode, knownObjectsMap, activeConnectionsWriters, invalidIds, notYetVerifiedIds, receivedIds);
+
+        switch (status) {
+          case 1:
+            sendError(writer, "INVALID_FORMAT", "Invalid transaction format");
+            invalidIds.put(hash, 1);
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case 2:
+            sendError(writer, "INVALID_TX_OUTPOINT", "Outpoint index not found");
+            invalidIds.put(hash, 2);
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case 3:
+            sendError(writer, "INVALID_TX_CONSERVATION", "Sum of inputs is less than sum of outputs");
+            invalidIds.put(hash, 3);
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case 4:
+            sendError(writer, "INVALID_TX_SIGNATURE", "Signature verification failed");
+            invalidIds.put(hash, 4);
+            try { socket.close(); } catch (IOException ignored) {}
+            break;
+          case -1:
+            sendError(writer, "UNKNOWN_OBJECT", "Transaction object not found");
+            invalidIds.put(hash, -1);
+            break;
+          case -5:
+            receivedIds.remove(hash);
+            sendError(writer, "UNFINDABLE_OBJECT", "Dependent transaction not received within 5s");
+            break;
+          case -9:
+            invalidIds.put(hash, -9);
+            sendError(writer, "INVALID_ANCESTRY", "Transaction depends on an invalid transaction");
+            break;
+          case 0:
+            if (!knownObjectsMap.containsKey(hash)) {
+              knownObjectsMap.put(hash, transactionDto);
+              saveObjects(knownObjectsMap);
+              broadcastObjectMsg(hash);
+            }
+            break;
+          default:
+            break;
+        }
+      } catch (IOException e) {
+        invalidIds.put(hash, 1);
+        sendError(writer, "INVALID_FORMAT", "IO parsing error occurred");
+        try { socket.close(); } catch (IOException ignored) {}
+      } finally {
+        notYetVerifiedIds.remove(hash);
+      }
+    }).start();
+
+  }
+
+  private void handleBlockObject(Socket socket, PrintWriter writer, JsonNode json) {
+    JsonNode blockNode = json.get("object");
+    String hash;
+    try {
+      hash = BlockHashUtils.computeBlockId(blockNode);
+    } catch (IOException e) {
+      sendError(writer, "INVALID_FORMAT", "Invalid object JSON");
+      try { socket.close(); } catch (IOException ignored) {}
+      return;
+    }
+
+    new Thread(() -> {
+      try {
         BlockDto blockDto = objectMapper.treeToValue(blockNode, BlockDto.class);
 
+
         if (blockDto == null || blockDto.type() == null || !blockDto.type().equals("block")) {
+          invalidIds.put(hash, -2);
           sendError(writer, "INVALID_FORMAT", "Invalid object format");
           try { socket.close(); } catch (IOException ignored) {}
           return;
         }
-
-        String hash = BlockHashUtils.computeBlockId(blockNode);
-
         if (knownBlocksEntryMap.containsKey(hash)) {
           return;
         }
-        notYetVerifiedIds.add(hash);
-        int status = BlockValidator.isBlockValid(blockDto, knownBlocksEntryMap, hash, knownObjectsMap, activeConnectionsWriters, invalidIds, notYetVerifiedIds);
-        notYetVerifiedIds.remove(hash);
+        int status = BlockValidator.isBlockValid(blockDto, knownBlocksEntryMap, hash, knownObjectsMap, activeConnectionsWriters, invalidIds, notYetVerifiedIds, receivedIds);
 
         switch (status) {
           case -1:
@@ -503,9 +561,9 @@ public class NetworkManager {
             try { socket.close(); } catch (IOException ignored) {}
             break;
           case -5:
+            receivedIds.remove(hash);
             sendError(writer, "UNFINDABLE_OBJECT",
                 "The node could not verify an object because it failed to receive a dependent object after 5s");
-            invalidIds.put(hash, -5);
             break;
           case -6:
             sendError(writer, "INVALID_BLOCK_COINBASE",
@@ -536,6 +594,8 @@ public class NetworkManager {
       } catch (IOException e) {
         sendError(writer, "INVALID_FORMAT", "IO parsing error occurred");
         try { socket.close(); } catch (IOException ignored) {}
+      } finally {
+        notYetVerifiedIds.remove(hash);
       }
     }).start();
   }
@@ -566,7 +626,7 @@ public class NetworkManager {
   }
 
   //here we basically delete the file and write to it again with new entries, so it's safe regarding duplicates, same applies to savePeers
-   private static void saveObjects(Map<String, TransactionDto> objects) {
+   private static synchronized void saveObjects(Map<String, TransactionDto> objects) {
     try {
       List<String> lines = new ArrayList<>();
       for (Map.Entry<String, TransactionDto> e : objects.entrySet()) {
@@ -624,7 +684,10 @@ public class NetworkManager {
       json.put("name", name);
       json.put("type", "error");
 
-      writer.println(objectMapper.writeValueAsString(json));
+      synchronized (writer) {
+        writer.println(objectMapper.writeValueAsString(json));
+      }
+
 
     } catch (IOException e) {
       System.err.println("Could not send error: " + e.getMessage());
@@ -686,13 +749,14 @@ public class NetworkManager {
         socket.close();
         return;
       }
-
       var response = objectMapper.createObjectNode();
 
       response.put("type", "chaintip");
       response.put("blockid", chainTip);
 
-      writer.println(objectMapper.writeValueAsString(response));
+      synchronized (writer) {
+        writer.println(objectMapper.writeValueAsString(response));
+      }
 
     } catch (IOException e) {
       try {
@@ -712,6 +776,10 @@ public class NetworkManager {
       }
 
       String blockId = json.get("blockid").asText();
+
+      if (invalidIds.containsKey(blockId)) {
+        return;
+      }
 
       if (knownObjectsMap.containsKey(blockId)) {
         sendError(writer, "INVALID_FORMAT", "Chaintip references a transaction");
